@@ -9,8 +9,10 @@
 // below identify the keys. Life counts quarter-hearts: 4 is one heart, the save's Life 19 with MaxLife 20 shows five
 // hearts, the last at three quarters. The offsets and hashes were measured on 1.4.3; a mismatch leaves the lightbar alone.
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "input.h"
 #include "layout.h"
@@ -23,12 +25,22 @@
 #define MAX_LIFE_ENTRY 5
 #define QUARTERS_PER_HEART 4
 #define WARN_QUARTERS QUARTERS_PER_HEART
-#define BLINK_NS 250000000ull
+// The 1.4.3 low-health flash measured from the screen: red for about 0.58 s in a 2.03 s cycle (a 30 s capture of
+// 23 transitions; the 3.3 s and 5.4 s gaps were missed pulses, not longer normal periods). The lightbar and the
+// haptic pulse follow the same cycle, starting when health enters the red level.
+#define WARN_PERIOD_NS 2030000000ull
+#define WARN_RED_NS 580000000ull
+#define WARN_STRONG_NS 120000000ull   // a short stronger thump at the start of the red flash
+#define WARN_RELEASE_NS 420000000ull  // the tail of the pulse fades before the flash ends
+#define WARN_RUMBLE 0.14f             // shares of the heavy motor, before rumble_strength and rumble_curve
+#define WARN_RUMBLE_HEAD 0.10f
+#define WARN_RUMBLE_TAIL 0.06f
 #define MAX_LIFE_LIMIT (100 * QUARTERS_PER_HEART)   // a sane MaxLife; more is a wrong chain
 
 enum { LED_UNKNOWN = -1, LED_OFF, LED_RED, LED_ORANGE, LED_GREEN };
 static int led = LED_UNKNOWN;
 static int shown = LED_UNKNOWN;   // the level logged last, -1 before the first health read
+static uint64_t red_started;      // when the red level began; the warning cycle is measured from here
 
 static int read_i32(uint64_t a, int32_t *v) { return a && plat_mem_read(a, v, sizeof *v); }
 static int read_u64(uint64_t a, uint64_t *v) { return a && plat_mem_read(a, v, sizeof *v); }
@@ -77,7 +89,38 @@ static int health(uint32_t *life, uint32_t *max_life) {
     return *max_life > 0 && *max_life <= MAX_LIFE_LIMIT;
 }
 
-// Only a change reaches SDL: steady colors change on a threshold, the red blink toggles every BLINK_NS.
+// TOTK_HEALTH_PERIOD_MS=<n> and TOTK_HEALTH_PHASE_MS=<n>: test knobs, not ini settings. They set the warning
+// cycle and delay its pulse by n ms, so the timing can be matched to a capture without a rebuild (read once).
+static uint64_t warn_period_ns(void) {
+    static uint64_t ns;
+    static int read;
+    if (!read) {
+        read = 1;
+        ns = WARN_PERIOD_NS;
+        const char *e = cfg_get("TOTK_HEALTH_PERIOD_MS");
+        if (e) {
+            long v = strtol(e, NULL, 10);
+            if (v >= 1000 && v <= 4000) ns = (uint64_t)v * 1000000ull;
+        }
+    }
+    return ns;
+}
+
+static uint64_t warn_offset_ns(void) {
+    static uint64_t ns;
+    static int read;
+    if (!read) {
+        read = 1;
+        const char *e = cfg_get("TOTK_HEALTH_PHASE_MS");
+        if (e) {
+            long v = strtol(e, NULL, 10);
+            if (v > 0) ns = (uint64_t)v * 1000000ull % warn_period_ns();
+        }
+    }
+    return ns;
+}
+
+// Only a change reaches SDL: steady colors change on a threshold, the red warning pulses on WARN_PERIOD_NS.
 static void led_set(int want) {
     if (want == led) return;
     switch (want) {
@@ -93,6 +136,8 @@ void lightbar_present(uint64_t now_ns) {
     uint32_t life, max_life;
     if (!health(&life, &max_life)) {
         shown = LED_UNKNOWN;
+        red_started = 0;
+        input_health_pulse(0);
         led_set(LED_OFF);
         return;
     }
@@ -102,9 +147,18 @@ void lightbar_present(uint64_t now_ns) {
         rt_log("lightbar: %s (life %u/%u quarter-hearts)",
                level == LED_RED ? "one heart, blinking red" : level == LED_GREEN ? "green" : "orange", life, max_life);
         shown = level;
+        red_started = level == LED_RED ? now_ns : 0;
     }
-    if (level == LED_RED)
-        led_set(now_ns / BLINK_NS % 2 == 0 ? LED_RED : LED_OFF);
-    else
+    if (level == LED_RED) {
+        uint64_t period = warn_period_ns(), off = warn_offset_ns();
+        uint64_t elapsed = now_ns - red_started;
+        uint64_t phase = elapsed >= off ? (elapsed - off) % period : period - (off - elapsed);
+        led_set(phase < WARN_RED_NS ? LED_RED : LED_OFF);
+        input_health_pulse(phase >= WARN_RED_NS ? 0
+                         : phase < WARN_STRONG_NS ? WARN_RUMBLE
+                         : phase < WARN_RELEASE_NS ? WARN_RUMBLE_HEAD : WARN_RUMBLE_TAIL);
+    } else {
+        input_health_pulse(0);
         led_set(level);
+    }
 }

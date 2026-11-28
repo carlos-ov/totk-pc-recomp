@@ -292,6 +292,8 @@ static VibrationValue vib_last[2] = {{0, 160, 0, 320}, {0, 160, 0, 320}};   // v
 static uint64_t vib_at[2], sent_at;                                          // vib_lock
 static uint16_t sent_low, sent_high;                                         // vib_lock
 static int vib_allowed = 1;                                                  // vib_lock: PermitVibration
+static float health_pulse;                                                   // vib_lock: runtime/lightbar.c's warning
+static int health_logged;                                                    // vib_lock
 
 static float clamp01(float v) { return v > 0 ? (v < 1 ? v : 1) : 0; }   // NaN -> 0
 // Share of a band at f Hz that goes to the light (high-frequency, right) motor: none at 160 Hz and below (the low band's
@@ -314,11 +316,32 @@ static void rumble_update(uint64_t now) {
         if (h > heavy) heavy = h;
         if (l > light) light = l;
     }
+    // The low-health warning rides the heavy motor. Its amplitude adds as energy, so the warning and a game
+    // rumble play together instead of one replacing the other.
+    if (health_pulse > 0 && vib_allowed && !env_zero("TOTK_RUMBLE"))
+        heavy = sqrtf(heavy * heavy + health_pulse * health_pulse);
     uint16_t lo = motor(clamp01(heavy)), hi = motor(clamp01(light));
     int changed = lo != sent_low || hi != sent_high, on = lo || hi;
     if (changed ? on && now - sent_at < RUMBLE_MIN_GAP_NS : !on || now - sent_at < RUMBLE_REFRESH_NS) return;
     input_rumble(lo, hi, on ? RUMBLE_MS : 0);
     sent_low = lo, sent_high = hi, sent_at = now;
+}
+
+// runtime/lightbar.c calls this on every present frame while the health warning is on. Setting the value and
+// calling rumble_update here keeps the warning refreshed with the game's rumble (which streams every few ms) and
+// also works when the game itself sends nothing: the pulse still starts, refreshes every 50 ms and ends.
+void input_health_pulse(float amplitude) {
+    uint64_t now = kern_now_ns();
+    plat_mutex_lock(&vib_lock);
+    health_pulse = amplitude > 0 ? (amplitude < 1 ? amplitude : 1) : 0;
+    if (health_pulse > 0 && !health_logged) {
+        rumble_cfg();
+        health_logged = 1;
+        rt_log("hid: health warning haptic on (amplitude %.2f, rumble strength %.0f%%)",
+               (double)health_pulse, rumble_strength * 100);
+    }
+    rumble_update(now);
+    plat_mutex_unlock(&vib_lock);
 }
 
 static void play(int side, const VibrationValue *v) {
