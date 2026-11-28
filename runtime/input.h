@@ -145,6 +145,9 @@ int input_rumble(uint16_t low, uint16_t high, uint32_t ms);
 uint16_t rumble_motor(float a, float curve, float strength);
 // TOTK_RUMBLE_TRIGGERS=1: input_rumble also drives the impulse triggers (Xbox) with the high motor's value.
 int input_rumble_triggers_enabled(void);
+// Lightbar: SDL_SetGamepadLED on the open gamepad, red, green and blue 0..255. 1 if a gamepad with a colour LED
+// took it. Callable from any thread.
+int input_led(uint8_t red, uint8_t green, uint8_t blue);
 
 // Motion (TOTK_MOTION=0 turns it off, live). input_motion_start starts the sensor thread once: every 4 ms it reads the
 // gamepad's gyro and accelerometer (when it has them) and feeds motion_global(). Callable from any thread.

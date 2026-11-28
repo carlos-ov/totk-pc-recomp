@@ -18,6 +18,7 @@
 #include "cheats.h"
 #include "fs.h"
 #include "gfx.h"
+#include "lightbar.h"
 #include "loadwin.h"
 #include "mods.h"
 #include "nvn_api.h"
@@ -311,6 +312,7 @@ static void series_shot(const tex_t *t, uint64_t n) {
 // frame_step_world_us) passed S seconds, so a run covers the same game time at any frame rate; any other frame is
 // counted by the back end only.
 void rt_frame_presented(const tex_t *t, uint64_t n) {
+    lightbar_present(kern_now_ns());   // one heart blinks red, host time (lightbar.c)
     const RtConfig *cfg = rt_config();
     series_shot(t, n);
     int64_t w = cfg->seconds ? frame_step_world_us() : -1;

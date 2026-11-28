@@ -40,6 +40,7 @@ static uint64_t next_scan;
 static volatile int32_t rumble_ready;   // the open gamepad has rumble motors (what input_rumble returns)
 static void rumble_cancel(void);
 static int pad_rumble;               // the open gamepad has rumble motors
+static int pad_led;                  // ... and a colour LED (DualSense lightbar, DualShock 4)
 static volatile int32_t pad_labels[4];  // ... and the labels of its south, east, west, north buttons (PAD_LABEL_*), any thread
 static int pad_east_a;               // ... and labels its east face button A (Nintendo layout under TOTK_PAD_LAYOUT=auto)
 static int pad_layout = -1;          // PAD_LAYOUT_* in effect for the open gamepad, -1 to pick again; live (cfg_version)
@@ -558,6 +559,7 @@ static void scan_pads(void) {
     pad_hidden = steam_hidden_n && steam_hidden_id(SDL_GetGamepadID(pad));
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
     plat_xchg32(&rumble_ready, pad_rumble);
+    pad_led = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false);
     pad_east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
     for (int i = 0; i < 4; i++) {
         SDL_GamepadButtonLabel lb = SDL_GetGamepadButtonLabel(pad, pad_sdl[PAD_SOUTH + i]);
@@ -575,9 +577,10 @@ static void scan_pads(void) {
     int motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
     uint16_t rv, rp;
     raw_ids(SDL_GetGamepadID(pad), &rv, &rp);
-    rt_log("input: gamepad \"%s\" %04x:%04x%s (%s, %s, east button %s)", SDL_GetGamepadName(pad), rv, rp,
+    rt_log("input: gamepad \"%s\" %04x:%04x%s (%s, %s, %s, east button %s)", SDL_GetGamepadName(pad), rv, rp,
            steam_virtual(pad) ? " Steam Input" : "", pad_rumble ? "rumble" : "no rumble",
-           motion ? "gyro and accelerometer" : "no motion sensors", pad_east_a ? "labelled A" : "not labelled A");
+           pad_led ? "lightbar" : "no lightbar", motion ? "gyro and accelerometer" : "no motion sensors",
+           pad_east_a ? "labelled A" : "not labelled A");
 }
 
 // Under lock: the layout of the open gamepad, picked again when a setting or the gamepad changed; logs each change.
@@ -1317,6 +1320,14 @@ int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
     rq = (RumbleReq){low, high, ms, 1};
     plat_cond_signal(&rq_cond);
     plat_mutex_unlock(&rq_lock);
+    return ok;
+}
+
+int input_led(uint8_t red, uint8_t green, uint8_t blue) {
+    int ok = 0;
+    plat_mutex_lock(&lock);
+    if (state == 1 && pad && pad_led) ok = SDL_SetGamepadLED(pad, red, green, blue);
+    plat_mutex_unlock(&lock);
     return ok;
 }
 
