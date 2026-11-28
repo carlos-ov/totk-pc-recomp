@@ -304,18 +304,27 @@ Windows does not present the Switch 2 Pro Controller as a gamepad SDL can open (
 
 Bridges that output a ViGEm DualShock 4 (ProCon2Windows, connectyourpro as tested) give buttons and rumble but no motion: their virtual DualShock 4 reports a gyro and an accelerometer that never change, so motion aiming and Ultrahand rotation do nothing. Run one bridge at a time; Steam Input can also claim the controller, so close Steam if the bridge does not find it.
 
-## Steam Input and motion
+## Steam Input
 
 A game Steam starts sees Steam's virtual gamepad in place of the controllers Steam Input reads (Steam lists them in
-`SDL_GAMECONTROLLER_IGNORE_DEVICES`), and that virtual pad has no gyro or accelerometer. With `motion = 1` the game
-clears that list before SDL starts (`runtime/input.c`, `steam_reveal`): buttons and sticks still come from the virtual
-pad, so Steam's remapping applies and nothing is read twice, and when the virtual pad has no sensors the motion thread
-opens the real controller behind it for its gyro and accelerometer only (`motion_source`). The log then shows
-`input: motion from "<name>" (<vendor>:<product>), the controller behind Steam Input's virtual gamepad`. This covers the
-Steam Controller and the Steam Deck's built-in controls, which Steam Input cannot be turned off for, and other
-controllers Steam Input wraps. A controller Steam hid serves for buttons only while no other gamepad is there (Steam's
-virtual pad can come up after the game starts); once the virtual pad is up the buttons move to it. With `motion = 0`
-at start Steam's list stays in force.
+`SDL_GAMECONTROLLER_IGNORE_DEVICES`), and that virtual pad has no gyro, accelerometer or lightbar. The game clears that
+list before its first gamepad scan (`runtime/input.c`, `steam_reveal`), with `motion` on or off: buttons and sticks
+still come from the virtual pad, so Steam's remapping applies and nothing is read twice. The motion thread opens the
+real controller behind it for its sensors when the virtual pad has none (`motion_source`), and the lightbar and motors
+use the real controller when the virtual pad cannot carry them (`output_pad`). The log then shows
+`input: motion from "<name>" (<vendor>:<product>), the controller behind Steam Input's virtual gamepad` and
+`input: lightbar from ...`. This covers the Steam Controller and the Steam Deck's built-in controls, which Steam Input
+cannot be turned off for, and other controllers Steam Input wraps. A controller Steam hid serves for buttons only while
+no other gamepad is there (Steam's virtual pad can come up after the game starts); once the virtual pad is up the
+buttons move to it.
+
+Steam Input can keep the physical controller open so that SDL never lists it. The virtual pad then has rumble (Steam
+forwards it) but no lightbar, and the log says `input: gamepad "<name>" 28de:11ff Steam Input (rumble, no lightbar,
+...)` followed by `input: Steam Input's virtual gamepad has no lightbar and the controller behind it is not visible to
+SDL`. The game cannot set a color it cannot reach. Disable Steam Input for the shortcut (Library, right-click the game,
+Properties, Controller, "Disable Steam Input") and launch again: the log shows the controller's own vendor:product and
+the lightbar, rumble and gyro all come from the game directly. The game maps the controller itself, so Steam Input is
+not needed for buttons or sticks.
 
 Steam switches the controller's gyro off while the game's layout binds nothing to it: the reports keep coming with the
 gyro at zero, and the game's request for it (SDL renews it every 3 s) does not win. The layout needs a gyro binding,

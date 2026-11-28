@@ -47,16 +47,20 @@ static int pad_layout = -1;          // PAD_LAYOUT_* in effect for the open game
 static unsigned pad_layout_seen;
 static volatile int32_t pad_layout_shown = -1;   // pad_layout for the menu (any thread), -1 without a gamepad
 // Steam Input: a game Steam starts gets SDL_GAMECONTROLLER_IGNORE_DEVICES, the vendor/product pairs of the controllers
-// Steam reads itself, and sees Steam's virtual gamepad in their place. That pad has no motion sensors, so a Steam
-// Controller, a Steam Deck or a DualSense under Steam Input gives no gyro. steam_reveal keeps the list here and clears
-// the hint: the buttons and sticks still come from the virtual pad (scan_pads skips the listed devices, so Steam's
-// remapping holds and nothing is read twice), and only the sensors come from the real controller (motion_source).
+// Steam reads itself, and sees Steam's virtual gamepad in their place. That pad has no motion sensors or lightbar and,
+// depending on the client, no rumble motors. steam_reveal keeps the list here and clears the hint: the buttons and
+// sticks still come from the virtual pad (scan_pads skips the listed devices, so Steam's remapping holds and nothing is
+// read twice), while the sensors (motion_source) and the lightbar and rumble motors (output_pad) come from the real
+// controller. The virtual pad is still used for an output it can carry itself, so Steam's rumble settings hold.
 enum { STEAM_HIDDEN_MAX = 64 };
 static uint16_t steam_hidden[STEAM_HIDDEN_MAX][2];   // vendor, product
 static int steam_hidden_n;
 static SDL_Gamepad *motion_extra;    // the hidden controller opened for its sensors only, NULL none
 static int pad_hidden;               // the open gamepad is a controller Steam hid (scan_pads' fallback)
 static uint64_t next_motion_scan;
+static SDL_Gamepad *out_extra;       // the hidden controller opened for its LED or motors, NULL none
+static int out_led, out_rumble;      // out_extra's capabilities
+static uint64_t next_out_scan;
 static SDL_JoystickID sensor_pad;    // the gamepad whose sensors the motion thread set up, 0 none
 static int sensor_ok;                // ... and it has both sensors, enabled
 static int motion_thread;            // 0 not started, 1 running, -1 off (TOTK_MOTION=0, no SDL)
@@ -458,10 +462,11 @@ static void stick(SDL_GamepadAxis ax, SDL_GamepadAxis ay, float dead, int32_t ou
 }
 
 // Before SDL_Init: keep the controllers Steam hid (steam_hidden) and let SDL open them. The list is
-// "0xVVVV/0xPPPP,..." (SDL's own format). With motion off (TOTK_MOTION=0 at start) Steam's list stays in force.
+// "0xVVVV/0xPPPP,..." (SDL's own format). The runtime needs them even with motion off: their lightbar and motors are
+// the only output Steam Input's virtual pad does not provide.
 static void steam_reveal(void) {
     const char *e = getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
-    if (!e || !*e || !cfg_bool("TOTK_MOTION")) return;
+    if (!e || !*e) return;
     for (const char *s = e; *s && steam_hidden_n < STEAM_HIDDEN_MAX;) {
         unsigned v, p;
         int used = 0;
@@ -478,8 +483,8 @@ static void steam_reveal(void) {
     if (!steam_hidden_n) return;
     // The environment outranks a hint of normal priority, so this one overrides it
     SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, "", SDL_HINT_OVERRIDE);
-    rt_log("input: Steam Input hides %d controller type(s); buttons stay on Steam's virtual gamepad, motion is read "
-           "from the controller itself", steam_hidden_n);
+    rt_log("input: Steam Input hides %d controller type(s); buttons stay on Steam's virtual gamepad, motion, lightbar "
+           "and rumble come from the controller itself", steam_hidden_n);
 }
 
 // The ids the device itself reports. SDL_GetGamepadVendorForID and ...ProductForID give a Steam virtual pad the ids of
@@ -518,6 +523,62 @@ static int unhidden_pad_present(void) {
     return found;
 }
 
+// Under lock: drop the controller opened only for its lightbar or motors. The virtual pad it belonged to is going away.
+static void output_close(void) {
+    if (!out_extra) return;
+    SDL_CloseGamepad(out_extra);
+    out_extra = NULL;
+    out_led = out_rumble = 0;
+}
+
+// Under lock: the gamepad that carries the lightbar (led = 1) or the motors (led = 0). The open pad when it has the
+// capability; otherwise the controller Steam hid behind its virtual pad, opened once and kept for these outputs. The
+// virtual pad itself stays the input device, so Steam's remapping and rumble settings are not bypassed when it can
+// carry the output.
+static SDL_Gamepad *output_pad(int led) {
+    if (state != 1) return NULL;
+    int virtual = pad && steam_hidden_n && steam_virtual(pad);
+    // Under Steam Input the physical controller's lightbar is preferred even if the virtual pad claims one: Steam's
+    // virtual pad does not forward a colour, and the controller is what the player sees.
+    if (pad && SDL_GamepadConnected(pad) && (led ? pad_led : pad_rumble) && !(led && virtual)) return pad;
+    if (out_extra && !SDL_GamepadConnected(out_extra)) {
+        rt_log("input: \"%s\" (output only) disconnected", SDL_GetGamepadName(out_extra));
+        output_close();
+    }
+    if (!out_extra && steam_hidden_n && pad && plat_now_ns() / 1000000u >= next_out_scan) {
+        next_out_scan = plat_now_ns() / 1000000u + RESCAN_MS;
+        int n = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&n), skip = SDL_GetGamepadID(pad);
+        for (int i = 0; ids && i < n && !out_extra; i++) {
+            if (ids[i] == skip || !steam_hidden_id(ids[i])) continue;
+            SDL_Gamepad *g = SDL_OpenGamepad(ids[i]);
+            if (!g) continue;
+            int rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(g), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+            int rgb = SDL_GetBooleanProperty(SDL_GetGamepadProperties(g), SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false);
+            if ((led && rgb) || (!led && rumble)) {
+                out_extra = g;
+                out_led = rgb;
+                out_rumble = rumble;
+                plat_xchg32(&rumble_ready, pad_rumble || rumble);
+                rt_log("input: %s from \"%s\" (%04x:%04x), the controller behind Steam Input's virtual gamepad",
+                       led ? "lightbar" : "rumble", SDL_GetGamepadName(g), SDL_GetGamepadVendor(g),
+                       SDL_GetGamepadProduct(g));
+            } else {
+                SDL_CloseGamepad(g);
+            }
+        }
+        SDL_free(ids);
+    }
+    if (out_extra && (led ? out_led : out_rumble)) return out_extra;
+    if (led && virtual && !pad_led && !out_extra) {
+        static volatile int32_t warned;
+        if (!plat_xchg32(&warned, 1))
+            rt_log("input: Steam Input's virtual gamepad has no lightbar and the controller behind it is not visible "
+                   "to SDL: the lightbar stays off (disable Steam Input for this game to let the game set it)");
+    }
+    return pad && (led ? pad_led : pad_rumble) ? pad : NULL;
+}
+
 // Open the first gamepad when none is open or the open one went away; logs once per change. A controller Steam hid
 // (steam_hidden) is taken only when no other gamepad is there, e.g. while Steam's virtual pad is not up yet, and gives
 // way to the virtual pad once it is (pad_physical looks again every RESCAN_MS while pad_hidden): otherwise Steam's
@@ -529,6 +590,7 @@ static void scan_pads(void) {
         rt_log("input: Steam Input's virtual gamepad is up: buttons move to it from \"%s\"", SDL_GetGamepadName(pad));
         if (!motion_extra && has_motion(pad)) motion_extra = pad;
         else SDL_CloseGamepad(pad);
+        output_close();
         pad = NULL;
         pad_hidden = 0;
         plat_xchg32(&rumble_ready, 0);
@@ -537,6 +599,7 @@ static void scan_pads(void) {
     if (pad) {
         plat_xchg32(&rumble_ready, 0);
         rumble_cancel();
+        output_close();
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
         // Its bias and an attempt collecting from it go with it; the next pad gets its own in pad_bias_select.
         motion_bias_reset(motion_global());
@@ -558,7 +621,9 @@ static void scan_pads(void) {
     if (!pad) return;
     pad_hidden = steam_hidden_n && steam_hidden_id(SDL_GetGamepadID(pad));
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
-    plat_xchg32(&rumble_ready, pad_rumble);
+    // A hidden controller behind Steam's virtual pad can take the motor even when the virtual pad reports none:
+    // output_pad finds it on the first request. Until then input_rumble must not refuse the request.
+    plat_xchg32(&rumble_ready, pad_rumble || (steam_hidden_n && steam_virtual(pad)));
     pad_led = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false);
     pad_east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
     for (int i = 0; i < 4; i++) {
@@ -630,6 +695,14 @@ static int test_pad_rumble_ms(void) {
     return e ? atoi(e) : 0;
 }
 
+// TOTK_TEST_PAD_STEAM=1: the test pad reports Steam's virtual gamepad ids and carries neither a lightbar nor motors,
+// as Steam Input's pad does under a DualSense. With SDL_GAMECONTROLLER_IGNORE_DEVICES naming the real controller, the
+// run exercises output_pad's fallback to the controller behind Steam.
+static int test_pad_steam(void) {
+    const char *e = cfg_get("TOTK_TEST_PAD_STEAM");
+    return e && *e && strcmp(e, "0");
+}
+
 static bool test_pad_rumble(void *userdata, Uint16 low, Uint16 high) {
     (void)userdata; (void)low; (void)high;
     plat_wait_ns((uint64_t)test_pad_rumble_ms() * 1000000ull);
@@ -650,8 +723,10 @@ static void test_pad_attach(void) {
     d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     d.naxes = SDL_GAMEPAD_AXIS_COUNT;
     d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
-    d.name = "TotK test gamepad";
-    if (test_pad_rumble_ms() > 0) d.Rumble = test_pad_rumble;
+    int steam = test_pad_steam();
+    d.name = steam ? "Steam Virtual Gamepad" : "TotK test gamepad";
+    if (steam) d.vendor_id = 0x28de, d.product_id = 0x11ff;
+    if (!steam && test_pad_rumble_ms() > 0) d.Rumble = test_pad_rumble;
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
     joy = id ? SDL_OpenJoystick(id) : NULL;
     if (!joy) {
@@ -1261,14 +1336,21 @@ static PlatCond rq_cond = PLAT_COND_INIT;
 static RumbleReq rq;
 static int rumble_stop;
 static PlatThread *rumble_thread;
+static volatile int32_t rumble_out_logged;
 
 static void rumble_write(uint16_t low, uint16_t high, uint32_t ms) {
-    SDL_Gamepad *g = NULL;
+    SDL_Gamepad *g = NULL, *src = NULL;
     int triggers = input_rumble_triggers_enabled();
     plat_mutex_lock(&lock);
-    if (state == 1 && pad && pad_rumble) g = SDL_OpenGamepad(SDL_GetGamepadID(pad));
+    if (state == 1) {
+        src = output_pad(0);
+        if (src) g = SDL_OpenGamepad(SDL_GetGamepadID(src));
+    }
     plat_mutex_unlock(&lock);
     if (!g) return;
+    if (steam_hidden_n && !plat_xchg32(&rumble_out_logged, 1))
+        rt_log("input: rumble to \"%s\" (%s)", SDL_GetGamepadName(g),
+               steam_virtual(src) ? "Steam Input's virtual gamepad" : "the controller behind Steam Input's virtual gamepad");
     SDL_RumbleGamepad(g, low, high, ms);
     if (triggers) SDL_RumbleGamepadTriggers(g, high, high, ms);   // unsupported pads return false: ignored
     SDL_CloseGamepad(g);
@@ -1326,9 +1408,47 @@ int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
 int input_led(uint8_t red, uint8_t green, uint8_t blue) {
     int ok = 0;
     plat_mutex_lock(&lock);
-    if (state == 1 && pad && pad_led) ok = SDL_SetGamepadLED(pad, red, green, blue);
+    SDL_Gamepad *src = output_pad(1);
+    if (src) ok = SDL_SetGamepadLED(src, red, green, blue);
     plat_mutex_unlock(&lock);
     return ok;
+}
+
+// Before plat_exit (ExitProcess runs no atexit handlers): stop the rumble worker, then clear the lightbar and both
+// motors on every gamepad the runtime wrote to. The clear matters with Steam Input, whose virtual pad has no lightbar:
+// without it the real controller keeps the red warning color after the game is gone.
+void input_shutdown(void) {
+    plat_mutex_lock(&rq_lock);
+    PlatThread *t = rumble_thread;
+    rq.pending = 0;
+    rumble_stop = 1;
+    plat_cond_signal(&rq_cond);
+    plat_mutex_unlock(&rq_lock);
+    if (t) plat_thread_join_ns(t, 300000000ull);
+    plat_mutex_lock(&rq_lock);
+    rumble_thread = NULL;
+    plat_mutex_unlock(&rq_lock);
+    plat_mutex_lock(&lock);
+    if (state == 1) {
+        (void)output_pad(1);   // open the controller behind Steam's virtual pad now if it carries the LED
+        (void)output_pad(0);
+        SDL_Gamepad *pads[2] = {pad, out_extra};
+        int cleared = 0;
+        for (int i = 0; i < 2; i++) {
+            SDL_Gamepad *g = pads[i];
+            if (!g || !SDL_GamepadConnected(g)) continue;
+            int rgb = i == 0 ? pad_led : out_led;
+            int rumble = i == 0 ? pad_rumble : out_rumble;
+            if (rgb) SDL_SetGamepadLED(g, 0, 0, 0), cleared = 1;
+            if (rumble) {
+                SDL_RumbleGamepad(g, 0, 0, 0);
+                if (input_rumble_triggers_enabled()) SDL_RumbleGamepadTriggers(g, 0, 0, 0);
+                cleared = 1;
+            }
+        }
+        if (cleared) rt_log("input: lightbar and motors cleared on exit");
+    }
+    plat_mutex_unlock(&lock);
 }
 
 // SDL gamepad sensor axes (SDL_sensor.h, a gamepad held in front of you): x to the right, y up out of the face (lying
